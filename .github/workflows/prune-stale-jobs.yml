@@ -1,0 +1,98 @@
+﻿name: Prune Stale Jobs
+
+on:
+  schedule:
+    - cron: "0 1 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prune-stale:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Prune listings older than 30 days
+        env:
+          STALE_DAYS: "30"
+        run: |
+          python - <<'EOF'
+          import json, os
+          import pandas as pd
+
+          csv_path = "filtered_jobs.csv"
+          stale_days = int(os.environ.get("STALE_DAYS", "30"))
+          pruned_stale = 0
+
+          if os.path.exists(csv_path):
+              df = pd.read_csv(csv_path)
+              if not df.empty and "date_posted" in df.columns:
+                  initial = len(df)
+                  posted = pd.to_datetime(df["date_posted"], errors="coerce", utc=True)
+                  cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=stale_days)
+                  keep_mask = posted.isna() | (posted >= cutoff)
+                  df = df[keep_mask]
+                  pruned_stale = initial - len(df)
+                  df.to_csv(csv_path, index=False)
+
+          with open("stale_prune_metrics.json", "w", encoding="utf-8") as f:
+              json.dump({"pruned_stale": int(pruned_stale), "stale_days": stale_days}, f, indent=2)
+          print(f"Pruned stale jobs (> {stale_days} days): {pruned_stale}")
+          EOF
+
+      - name: Commit and push if stale jobs were removed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add filtered_jobs.csv
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: prune stale job listings older than 30 days"
+            git push
+          else
+            echo "No stale rows removed from filtered_jobs.csv."
+          fi
+
+      - name: Send Discord notification
+        if: always() && env.DISCORD_WEBHOOK_URL != ''
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          python - <<'EOF'
+          import json, os, urllib.request
+
+          webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+          if not webhook:
+              raise SystemExit(0)
+
+          metrics = {"pruned_stale": 0, "stale_days": 30}
+          if os.path.exists("stale_prune_metrics.json"):
+              with open("stale_prune_metrics.json", "r", encoding="utf-8") as f:
+                  metrics.update(json.load(f))
+
+          content = (
+              f"**Stale Jobs Cleanup Complete** (`${{ job.status }}`)\n"
+              f"- Removed listings older than **{metrics.get('stale_days', 30)} days**: **{metrics.get('pruned_stale', 0)}**"
+          )
+          req = urllib.request.Request(
+              webhook,
+              data=json.dumps({"content": content}).encode("utf-8"),
+              headers={"Content-Type": "application/json", "User-Agent": "JobScraperBot/1.0"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print("Discord webhook status:", resp.status)
+          EOF

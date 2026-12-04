@@ -1,0 +1,12 @@
+﻿run_metrics.json
+tailored_applications/
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store

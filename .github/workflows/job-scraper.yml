@@ -1,0 +1,87 @@
+﻿name: Automated Job Scraper
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scrape-and-apply:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run job scraper
+        env:
+          GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: python job_scraper.py
+
+      - name: Write job summary
+        run: |
+          echo "### Job Scraper Run Summary" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f run_metrics.json ]; then
+            cat run_metrics.json >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No run_metrics.json generated." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Commit and push updated filtered_jobs.csv
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add filtered_jobs.csv
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update filtered_jobs.csv with new job matches"
+            git push
+          else
+            echo "No changes to filtered_jobs.csv to commit."
+          fi
+
+      - name: Send Discord notification
+        if: always() && env.DISCORD_WEBHOOK_URL != ''
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          python - <<'EOF'
+          import json, os, urllib.request
+
+          webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+          if not webhook:
+              raise SystemExit(0)
+
+          metrics = {"new_added": 0, "pruned_count": 0, "emails_sent": 0}
+          if os.path.exists("run_metrics.json"):
+              with open("run_metrics.json", "r", encoding="utf-8") as f:
+                  metrics.update(json.load(f))
+
+          content = (
+              f"**Job Scraper Run Complete** (`${{ job.status }}`)\n"
+              f"- New matches added: **{metrics.get('new_added', 0)}**\n"
+              f"- Pruned rows: **{metrics.get('pruned_count', 0)}**\n"
+              f"- Direct emails sent: **{metrics.get('emails_sent', 0)}**"
+          )
+          req = urllib.request.Request(
+              webhook,
+              data=json.dumps({"content": content}).encode("utf-8"),
+              headers={"Content-Type": "application/json", "User-Agent": "JobScraperBot/1.0"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print("Discord webhook status:", resp.status)
+          EOF
